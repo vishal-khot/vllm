@@ -1143,3 +1143,25 @@ def test_pooled_prefill_and_decode(monkeypatch, num_probes, exact_pools):
             got = out[b][out[b] >= 0].tolist()
             _check_row(got, n - 1, scores, recall=num_probes == C)
         assert int(out.min()) >= -1
+
+
+@pytest.mark.parametrize("num_probes", [C, 4])
+def test_pooled_prefill_row_slices_select_the_same(monkeypatch, num_probes):
+    """Prefill scores its rows in slices to bound the candidate scratch; slices
+    that straddle requests must leave every row's selection bit-identical."""
+    rows = len(POOLED_LENGTHS)
+    qb = _queries(sum(POOLED_LENGTHS), seed=5, heads=POOL_HEADS)
+    want, _ = PooledSetup(num_probes).step(monkeypatch, [0] * rows, POOLED_LENGTHS, qb)
+
+    calls = []
+    real = ivf_sparse_indexer.select_ivf_topk
+
+    def spy(**kw):
+        calls.append(kw["q_fp8"].shape[0])
+        real(**kw)
+
+    monkeypatch.setattr(ivf_sparse_indexer, "select_ivf_topk", spy)
+    monkeypatch.setattr(ivf_sparse_indexer, "_prefill_slice_rows", lambda width: 37)
+    got, _ = PooledSetup(num_probes).step(monkeypatch, [0] * rows, POOLED_LENGTHS, qb)
+    assert len(calls) > rows and max(calls) == 37
+    assert torch.equal(got, want)

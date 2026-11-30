@@ -1363,8 +1363,17 @@ def _collect_by_scan(
     )
 
 
+# Prefill scores its rows in slices whose candidate scores fit this budget, so
+# the scratch no longer grows with the scheduled token count.
+PREFILL_SCORE_SLICE_BYTES = 1 << 30
+
+
+def _prefill_slice_rows(width: int) -> int:
+    return max(1, PREFILL_SCORE_SLICE_BYTES // (width * 4))
+
+
 def _select_scratch_bytes(config: IvfIndexerConfig) -> int:
-    """Prefill candidate scratch the profiler reserves: every scheduled row with
+    """Per-row candidate width cap, as bytes for every scheduled row: every row with
     a share of the longest context's pools as candidates. Probing P of C
     clusters finds about P / C of the pools; the share is twice that (clusters
     are uneven), at least a quarter and at most all of them, and all of them
@@ -1397,7 +1406,11 @@ def _reserve_profile_memory(config: IvfIndexerConfig, device: torch.device) -> N
     # pools and their expansion to tokens.
     probe_bytes = max_tokens * (C * 33 + 16 + config.topk * 4)
     probe_bytes += max_tokens * (config.topk + 1) * config.kpool * 4
-    prefill_bytes = _select_scratch_bytes(config)
+    # Prefill scores one row slice at a time (see _prefill_slice_rows).
+    prefill_bytes = min(
+        _select_scratch_bytes(config),
+        max(PREFILL_SCORE_SLICE_BYTES, (max_len + config.topk) * 4),
+    )
     # Decode rows use the full pool capacity as their candidate width.
     decode_bytes = max_reqs * (max_len * 8 + config.topk * 4)
     # Per centroid: the fp32 master.
@@ -1640,46 +1653,51 @@ def sparse_attn_indexer_ivf(
                     kpool=kpool,
                 )
                 continue
-            real_mass = (
-                q_fp8.new_empty((hi - lo,), dtype=torch.float32) if measure else None
+            num_rows = hi - lo
+            # The segment's per-row candidate width, fixed before slicing so a
+            # row selects the same keys whatever slice it lands in. A query
+            # sees at most its request's pools: no width read-back.
+            width = min(
+                max(max_scratch_bytes // (num_rows * 4) - config.topk, config.topk),
+                max(num_pools_cpu[first:last]),
             )
-            select_ivf_topk(
-                key=key,
-                state=state,
-                q_fp8=q_fp8[rows],
-                weights=weights[rows],
-                row_batch=row_batch[lo:hi],
-                query_pos=pool_pos[lo:hi],
-                config=config,
-                out=topk_indices_buffer[rows],
-                topk_backend=topk_backend,
-                layout=layout,
-                max_scratch_bytes=max_scratch_bytes,
-                # A query sees at most its request's pools: no width read-back.
-                max_width=max(num_pools_cpu[first:last]),
-                token_lens=token_lens[lo:hi],
-                score_sum_out=real_mass,
-            )
+            step = _prefill_slice_rows(width)
+            real_mass = exact_out = exact_mass = None
             if measure:
+                real_mass = q_fp8.new_empty((num_rows,), dtype=torch.float32)
                 # Dense segments are exact; only probed segments lose mass.
                 exact_out = torch.full_like(topk_indices_buffer[rows], -1)
-                exact_mass = q_fp8.new_empty((hi - lo,), dtype=torch.float32)
-                select_ivf_topk(
+                exact_mass = q_fp8.new_empty((num_rows,), dtype=torch.float32)
+            for s in range(0, num_rows, step):
+                part = slice(s, min(s + step, num_rows))
+                pos = slice(lo + part.start, lo + part.stop)
+                out_rows = slice(start + pos.start, start + pos.stop)
+                rows_args = dict(
                     key=key,
                     state=state,
-                    q_fp8=q_fp8[rows],
-                    weights=weights[rows],
-                    row_batch=row_batch[lo:hi],
-                    query_pos=pool_pos[lo:hi],
-                    config=exact_config,
-                    out=exact_out,
+                    q_fp8=q_fp8[out_rows],
+                    weights=weights[out_rows],
+                    row_batch=row_batch[pos],
+                    query_pos=pool_pos[pos],
                     topk_backend=topk_backend,
                     layout=layout,
-                    max_scratch_bytes=max_scratch_bytes,
-                    max_width=max(num_pools_cpu[first:last]),
-                    token_lens=token_lens[lo:hi],
-                    score_sum_out=exact_mass,
+                    max_width=width,
+                    token_lens=token_lens[pos],
                 )
+                select_ivf_topk(
+                    config=config,
+                    out=topk_indices_buffer[out_rows],
+                    score_sum_out=None if real_mass is None else real_mass[part],
+                    **rows_args,
+                )
+                if measure:
+                    select_ivf_topk(
+                        config=exact_config,
+                        out=exact_out[part],
+                        score_sum_out=exact_mass[part],
+                        **rows_args,
+                    )
+            if measure:
                 ivf_fidelity.record(
                     k_cache_prefix,
                     "prefill",
